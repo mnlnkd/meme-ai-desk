@@ -1,4 +1,5 @@
 
+import os
 import streamlit as st
 import requests
 import pandas as pd
@@ -29,13 +30,25 @@ border:1px solid #64748b}
 
 BASE = "https://api.dexscreener.com"
 
-# SUPABASE
+# SUPABASE / RAILWAY / STREAMLIT
 
-try:
-    DB = st.secrets["SUPABASE_URL"].rstrip("/")
-    KEY = st.secrets["SUPABASE_KEY"]
-except Exception:
-    st.error("Проверь Streamlit Secrets")
+def get_secret(name):
+    value = os.getenv(name)
+    if value:
+        return value.strip()
+    try:
+        return str(st.secrets[name]).strip()
+    except Exception:
+        return ""
+
+DB = get_secret("SUPABASE_URL").rstrip("/")
+KEY = get_secret("SUPABASE_KEY")
+
+if not DB or not KEY:
+    st.error(
+        "Проверь SUPABASE_URL и SUPABASE_KEY "
+        "в Railway Variables или Streamlit Secrets."
+    )
     st.stop()
 
 HEADERS = {
@@ -44,7 +57,7 @@ HEADERS = {
     "Prefer": "return=representation"
 }
 
-if not KEY.startswith("sb_secret_"):
+if not KEY.startswith(("sb_secret_", "sb_publishable_")):
     HEADERS["Authorization"] = "Bearer " + KEY
 
 def utc():
@@ -59,14 +72,19 @@ def load_state():
     )
     r.raise_for_status()
     rows = r.json()
+
     if len(rows) != 1:
         raise ValueError("Missing state")
+
     d = rows[0]
     positions = d["positions"]
+
     if positions == []:
         positions = {}
+
     if not isinstance(positions, dict):
         raise ValueError("Invalid positions")
+
     return dict(
         balance=float(d["balance"]),
         running=d["running"],
@@ -87,6 +105,7 @@ def save_state(a):
         "scan_log": a["logs"][-200:],
         "updated_at": utc()
     }
+
     r = requests.patch(
         DB + "/rest/v1/bot_state",
         headers=HEADERS,
@@ -97,10 +116,13 @@ def save_state(a):
         json=payload,
         timeout=15
     )
+
     r.raise_for_status()
     rows = r.json()
+
     if len(rows) != 1:
         raise ValueError("State conflict")
+
     a["updated_at"] = rows[0]["updated_at"]
 
 def get(url):
@@ -118,6 +140,7 @@ def number(x):
 @st.cache_data(ttl=55)
 def scan():
     profiles = get(BASE + "/token-profiles/latest/v1")
+
     return list(dict.fromkeys(
         t["tokenAddress"] for t in profiles
         if t.get("chainId") == "solana"
@@ -129,14 +152,18 @@ def market(address):
         pairs = get(
             BASE + "/token-pairs/v1/solana/" + address
         )
+
         pairs = [
             p for p in pairs
             if p.get("baseToken", {}).get("address") == address
         ]
+
         if not pairs:
             return None
 
-        p = max(pairs, key=lambda p:
+        p = max(
+            pairs,
+            key=lambda p:
             number((p.get("liquidity") or {}).get("usd")) or 0
         )
 
@@ -153,6 +180,7 @@ def market(address):
             buys=number(tx.get("buys")),
             sells=number(tx.get("sells"))
         )
+
     except Exception:
         return None
 
@@ -163,6 +191,7 @@ def risk(address):
             "https://api.rugcheck.xyz/v1/tokens/"
             + address + "/report/summary"
         )
+
         score = number(r.get("score_normalised"))
         risks = r.get("risks")
 
@@ -179,6 +208,7 @@ def risk(address):
             return "BLOCK"
 
         return "PASS" if score <= 20 else "BLOCK"
+
     except Exception:
         return "UNKNOWN"
 
@@ -189,6 +219,7 @@ def holders(address):
             "https://api.rugcheck.xyz/v1/tokens/"
             + address + "/report"
         )
+
         rows = r.get("topHolders")
 
         if not isinstance(rows, list) or len(rows) < 10:
@@ -207,12 +238,14 @@ def holders(address):
             if max(vals) <= 15 and sum(vals) <= 40
             else "BLOCK"
         )
+
     except Exception:
         return "UNKNOWN"
 
 def check(v, fn):
     if v is None:
         return "UNKNOWN"
+
     return "PASS" if fn(v) else "BLOCK"
 
 def agents(c, a):
@@ -234,9 +267,14 @@ def agents(c, a):
 
 def eligible(g):
     return all(g[k] == "PASS" for k in [
-        "Scanner", "Liquidity", "RugCheck",
-        "Holders", "Volume", "Momentum",
-        "Buy pressure", "Sizer"
+        "Scanner",
+        "Liquidity",
+        "RugCheck",
+        "Holders",
+        "Volume",
+        "Momentum",
+        "Buy pressure",
+        "Sizer"
     ])
 
 def valid_price(c):
@@ -244,21 +282,26 @@ def valid_price(c):
 
 def buy(a, c):
     k = c["address"]
+
     a["positions"][k] = dict(
         token=c["token"],
         qty=3 * .99 / (c["price"] * 1.01),
         cost=3.,
         pair=c["pair"]
     )
+
     a["balance"] -= 3
 
 def sell(a, k, c, reason):
     p = a["positions"].pop(k)
+
     value = p["qty"] * c["price"] * .99 * .99
+
     a["balance"] += value
+
     a["history"].append(dict(
         token=p["token"],
-        pnl=round(value-p["cost"], 4),
+        pnl=round(value - p["cost"], 4),
         reason=reason,
         time=utc()
     ))
@@ -274,10 +317,12 @@ def persist(a):
         st.stop()
 
 st.title("🤖 MEME AI DESK v0.4")
-st.caption("PAPER TRADING • Persistent Memory")
+
+st.caption("PAPER TRADING • Persistent Memory • Railway")
+
 st.warning(
     "Только виртуальные деньги. "
-    "Не круглосуточный сервер. "
+    "Автосканирование работает при активной сессии. "
     "Автовход только после критических проверок."
 )
 
@@ -286,10 +331,24 @@ def panel():
 
     try:
         a = load_state()
+
+    except requests.exceptions.HTTPError as e:
+        status = (
+            e.response.status_code
+            if e.response is not None
+            else "UNKNOWN"
+        )
+
+        st.error(
+            f"🔴 Supabase OFFLINE. HTTP {status}. "
+            "Проверь Variables и доступ к bot_state."
+        )
+        st.stop()
+
     except Exception:
         st.error(
             "🔴 Supabase OFFLINE. "
-            "Проверь Secrets и доступ к bot_state."
+            "Проверь подключение и таблицу bot_state."
         )
         st.stop()
 
@@ -313,10 +372,13 @@ def panel():
         risk.clear()
         holders.clear()
 
-    st.write("Режим: " + ("AUTO" if a["running"] else "STOP"))
+    st.write(
+        "Режим: " + ("AUTO" if a["running"] else "STOP")
+    )
 
     try:
         addresses = scan()
+
     except Exception:
         addresses = []
         st.error("Сканер недоступен")
@@ -341,11 +403,13 @@ def panel():
     if a["running"] and (
         time.time() - last >= 55 or refresh
     ):
+
         a["cycles"] += 1
         passed = 0
         opened = 0
 
         for k, p in list(a["positions"].items()):
+
             c = coins.get(k)
 
             if not valid_price(c):
@@ -360,12 +424,16 @@ def panel():
             )
 
             if ret <= -.10 or ret >= .20:
+
                 sell(
-                    a, k, c,
+                    a,
+                    k,
+                    c,
                     "Stop loss" if ret <= -.10 else "Take profit"
                 )
 
         for k in addresses:
+
             c = coins.get(k)
 
             if not c:
@@ -374,6 +442,7 @@ def panel():
             g = agents(c, a)
 
             if eligible(g):
+
                 passed += 1
 
                 if (
@@ -397,30 +466,47 @@ def panel():
     missing = False
 
     for k, p in a["positions"].items():
+
         c = coins.get(k)
 
         if not valid_price(c) or c["pair"] != p["pair"]:
             missing = True
+
         else:
-            values.append(p["qty"] * c["price"] * .99 * .99)
+            values.append(
+                p["qty"] * c["price"] * .99 * .99
+            )
 
-    equity = None if missing else a["balance"] + sum(values)
+    equity = (
+        None if missing
+        else a["balance"] + sum(values)
+    )
 
-    st.metric("Свободный баланс", f"${a['balance']:.2f}")
+    st.metric(
+        "Свободный баланс",
+        f"${a['balance']:.2f}"
+    )
 
     st.metric(
         "Стоимость портфеля",
-        "Нет котировки" if equity is None else f"${equity:.2f}"
+        "Нет котировки"
+        if equity is None
+        else f"${equity:.2f}"
     )
 
     curve = [45.]
+
     for trade in a["history"]:
         curve.append(curve[-1] + trade["pnl"])
 
     st.caption("Кривая реализованного результата")
-    st.line_chart(pd.DataFrame({"USD": curve}))
+
+    st.line_chart(
+        pd.DataFrame({"USD": curve})
+    )
 
     if coins:
+
         st.subheader("Рынок")
 
         st.dataframe(
@@ -433,7 +519,8 @@ def panel():
         k = st.selectbox(
             "Токен",
             list(coins),
-            format_func=lambda k: coins[k]["token"] + " • " + k[:8]
+            format_func=lambda k:
+            coins[k]["token"] + " • " + k[:8]
         )
 
         c = coins[k]
@@ -453,8 +540,10 @@ def panel():
         ]
 
         for i, (name, status) in enumerate(g.items()):
+
             x = 170 + 110 * math.sin(i * math.tau / 10)
             y = 170 - 110 * math.cos(i * math.tau / 10)
+
             color = colors[status]
 
             svg.append(
@@ -472,10 +561,15 @@ def panel():
         st.write(g)
 
         st.info(
-            "AUTO: " + ("PASS" if eligible(g) else "BLOCK / UNKNOWN")
+            "AUTO: " + (
+                "PASS" if eligible(g)
+                else "BLOCK / UNKNOWN"
+            )
         )
 
-        st.caption("Ручная симуляция. Не рекомендация.")
+        st.caption(
+            "Ручная симуляция. Не рекомендация."
+        )
 
         can_buy = (
             k not in a["positions"]
@@ -486,7 +580,10 @@ def panel():
             and c["liq"] > 0
         )
 
-        if st.button("Тестовая покупка $3", disabled=not can_buy):
+        if st.button(
+            "Тестовая покупка $3",
+            disabled=not can_buy
+        ):
             buy(a, c)
             persist(a)
             st.rerun()
@@ -497,13 +594,20 @@ def panel():
             and c["pair"] == a["positions"][k]["pair"]
         )
 
-        if st.button("Тестовая продажа", disabled=not can_sell):
+        if st.button(
+            "Тестовая продажа",
+            disabled=not can_sell
+        ):
             sell(a, k, c, "Manual")
             persist(a)
             st.rerun()
 
     st.subheader("Журнал AUTO")
-    st.metric("Циклы сканирования", a["cycles"])
+
+    st.metric(
+        "Циклы сканирования",
+        a["cycles"]
+    )
 
     st.dataframe(
         pd.DataFrame(a["logs"][::-1]),
@@ -511,18 +615,39 @@ def panel():
     )
 
     st.subheader("Позиции")
-    st.dataframe(pd.DataFrame(a["positions"].values()))
+
+    st.dataframe(
+        pd.DataFrame(a["positions"].values())
+    )
 
     st.subheader("История")
-    st.dataframe(pd.DataFrame(a["history"]))
+
+    st.dataframe(
+        pd.DataFrame(a["history"])
+    )
 
     pnl = sum(t["pnl"] for t in a["history"])
-    n = len(a["history"])
-    wins = sum(t["pnl"] > 0 for t in a["history"])
 
-    st.metric("Реализованный PnL", f"${pnl:.2f}")
-    st.metric("Закрытые сделки", n)
-    st.metric("Прибыльные сделки", f"{wins/n:.1%}" if n else "—")
+    n = len(a["history"])
+
+    wins = sum(
+        t["pnl"] > 0 for t in a["history"]
+    )
+
+    st.metric(
+        "Реализованный PnL",
+        f"${pnl:.2f}"
+    )
+
+    st.metric(
+        "Закрытые сделки",
+        n
+    )
+
+    st.metric(
+        "Прибыльные сделки",
+        f"{wins/n:.1%}" if n else "—"
+    )
 
     st.download_button(
         "Скачать историю CSV",
@@ -531,10 +656,14 @@ def panel():
         "text/csv"
     )
 
-    st.caption("Последнее сохранение: " + a["updated_at"])
+    st.caption(
+        "Последнее сохранение: " + a["updated_at"]
+    )
+
     st.caption(
         "Комиссия и проскальзывание по 1% на сторону. "
         "Стопы проверяются дискретно и не гарантируют цену."
     )
 
 panel()
+
